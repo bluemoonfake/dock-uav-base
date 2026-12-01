@@ -1,70 +1,68 @@
-# DockLink
+# DockLink Hardware Experiment
 
-DockLink exchanges GNSS measurements and status between a dock and a UAV using ROS 2 Jazzy and Zenoh over IP or NetBird. The UBX backend reads the GPSD raw stream and publishes one `LinkGps` v2 message per F9P measurement epoch. Each message carries position, NED velocity, the original timestamp, RTK status, and covariance when available.
+DockLink exchanges GNSS measurements and status between a physical Dock and a PX4 UAV over ROS 2 Jazzy and Zenoh. The Dock's u-blox F9P feeds GPSD. The UBX backend publishes one `LinkGps` v2 sample per GNSS measurement epoch, including position, NED velocity, UTC measurement time, RTK status, and covariance when available.
 
 ## Build
 
-Use Ubuntu 24.04, ROS 2 Jazzy, and colcon. The UAV build uses the `px4_msgs` submodule pinned to [v1.17.0](https://github.com/PX4/px4_msgs/tree/86d8239e962f6939e05c3737784f60c02fa884db). Use it with compatible PX4 1.17 firmware. The dock uses GPSD with the F9P. Both hosts need `zenoh-bridge-ros2dds` for network operation.
+Use Ubuntu 24.04, ROS 2 Jazzy, rosdep, and colcon. Both hosts need matching DockLink interfaces and `zenoh-bridge-ros2dds`. The UAV uses compatible PX4 1.17 firmware, its existing MicroXRCEAgent, and the `px4_msgs` submodule pinned to v1.17.0.
 
 ```bash
+git clone --branch experiment --recurse-submodules https://github.com/bluemoonfake/dock-uav-base.git
+cd dock-uav-base
 source /opt/ros/jazzy/setup.bash
-git submodule update --init --recursive
 rosdep install --from-paths src --ignore-src -y
 colcon build --symlink-install
-source install/setup.bash
 ```
 
-For a UAV-only build, add `--packages-up-to docklink_uav_cpp` to the build command.
-
-## Test
-
-```bash
-./scripts/test_single_machine_sitl.sh --dock-only
-# Run after starting PX4 SITL and MicroXRCEAgent.
-./scripts/test_single_machine_sitl.sh
-# Test just the UAV against PX4 SITL.
-./scripts/test_single_machine_sitl.sh --uav-only
-```
+For an existing checkout, use `git switch experiment` and `git submodule update --init --recursive` before building.
 
 ## Run on the Dock and UAV
 
-```bash
-# On the dock
-./scripts/run_dock_all.sh
+Confirm the UAV can reach the Dock over NetBird or direct IP. The shipped Zenoh configuration uses ROS domain `42` and the Dock listens on TCP `7447`. Start PX4 and its MicroXRCEAgent on the UAV, and GPSD on the Dock.
 
-# On the UAV, use the dock's actual IP address.
-./scripts/run_uav_all.sh 100.x.y.z
-```
-
-The [shared launcher](scripts/run_docklink.sh) also supports running just one part. Use `./scripts/run_docklink.sh dock --local` or `./scripts/run_docklink.sh uav --local` for ROS 2 nodes only, and `./scripts/run_docklink.sh uav --bridge-only 100.x.y.z` for the UAV bridge alone. To run a fake Dock with Zenoh, use `./scripts/run_dock_all.sh gnss_backend:=fake`.
-
-Both hosts must use the same `LinkGps` v2 build. The dock uses `gpsd` by default. To enable UBX, confirm GPSD forwards the F9P's `NAV-PVT` frames, install `python3-venv` and the dependencies below, then set `gnss_backend: ubx` in [dock.yaml](src/docklink_dock_cpp/config/dock.yaml). After verifying clock synchronization between the two hosts, enable `gnss_clocks_synchronized` in [uav.yaml](src/docklink_uav_cpp/config/uav.yaml).
+For synchronized GNSS, confirm GPSD forwards F9P `NAV-PVT` frames. Install `python3-venv` on the Dock and create the environment as the account that runs DockLink.
 
 ```bash
 /usr/bin/python3 -m venv --system-site-packages ~/.local/share/docklink/gnss
-~/.local/share/docklink/gnss/bin/pip install -r src/docklink_dock_cpp/config/ubx-requirements.txt
+~/.local/share/docklink/gnss/bin/python -m pip install -r src/docklink_dock_cpp/config/ubx-requirements.txt
 ```
 
-| UAV topic | Data |
-| --- | --- |
-| `/target/gnss` | Synchronized position and velocity in `LinkGps` v2 for the EKF |
-| `/target/velocity` | Fresh 3D ENU velocity with covariance when available |
-| `/target/gps` | Compatibility `NavSatFix` with WGS84 ellipsoid height |
+In [dock.yaml](src/docklink_dock_cpp/config/dock.yaml), set `gnss_backend: ubx`. Verify UTC clock synchronization between the Dock and UAV, then set `gnss_clocks_synchronized: true` in [uav.yaml](src/docklink_uav_cpp/config/uav.yaml). Apply the settings to the running installation or rebuild after editing the files.
 
 ```bash
+# On the Dock
+./scripts/run_dock_all.sh
+
+# On the UAV, set DOCK_IP to the Dock's reachable IP.
+./scripts/run_uav_all.sh "$DOCK_IP"
+```
+
+## Verify GNSS on the UAV
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
+export ROS_DOMAIN_ID=42 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+unset ROS_LOCALHOST_ONLY
 ros2 topic echo /target/gnss --once --qos-reliability best_effort
 ```
 
+Check `interface_version: 2`, `timestamp_valid`, `measurement_age_valid`, `measurement_fresh`, `position_valid`, `horizontal_velocity_valid`, and `vertical_velocity_valid` before feeding the sample to the EKF. `/target/gnss` carries both position and velocity. `/target/gps` remains available for `NavSatFix` consumers.
+
 ## Deploy over SSH
 
-Use the [deployment tool](scripts/deploy_docklink.sh) with the [existing systemd services](autostart_systemd.md). Set the two SSH destinations and the release ID. The default build uses the initialized submodule on the UAV. To select an existing PX4 underlay, append the absolute path to its `setup.bash` on the UAV after the release ID. `activate` checks that GNSS reaches the UAV, and `rollback` restores the previous pair.
+Follow the [systemd setup](autostart_systemd.md) on both hosts. Set `DOCK_SSH` and `UAV_SSH` to the service accounts' SSH destinations and `RELEASE` to a new release ID. For an existing pair, the command below stages synchronized UBX after the raw feed and clock checks above. The `-` selects the bundled `px4_msgs` submodule.
 
 ```bash
-./scripts/deploy_docklink.sh --help
-./scripts/deploy_docklink.sh stage "$DOCK_SSH" "$UAV_SSH" "$RELEASE"
+./scripts/deploy_docklink.sh stage "$DOCK_SSH" "$UAV_SSH" "$RELEASE" - ubx true
 ./scripts/deploy_docklink.sh activate "$DOCK_SSH" "$UAV_SSH" "$RELEASE"
-# Restore the previous release when needed.
+# Restore the previous pair when needed.
 ./scripts/deploy_docklink.sh rollback "$DOCK_SSH" "$UAV_SSH" "$RELEASE"
 ```
+
+`activate` checks that a `LinkGps` v2 sample reaches the UAV. Use the sample checks above to confirm time and velocity validity.
+
+For a single-machine simulation, see the [sitl branch](https://github.com/bluemoonfake/dock-uav-base/tree/sitl).
 
 License Apache-2.0.
