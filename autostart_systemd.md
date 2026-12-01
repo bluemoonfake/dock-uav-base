@@ -83,7 +83,7 @@ KillMode=control-group
 WantedBy=multi-user.target
 ```
 
-Nếu máy không dùng NetBird, xóa `netbird.service` khỏi `After` và `Wants`, đồng thời xóa dòng `Requires=netbird.service`. Nếu GPS không dùng gpsd, xóa `gpsd.socket gpsd.service` khỏi `After` và `Wants`.
+Nếu máy không dùng NetBird, xóa `netbird.service` khỏi `After` và `Wants`, đồng thời xóa dòng `Requires=netbird.service`. Cả backend GPSD và UBX đều dùng dịch vụ GPSD hiện tại. Để bật UBX, cài dependency bằng tài khoản dịch vụ, cấu hình `gnss_backend` trong Dock YAML và khởi động lại dịch vụ DockLink. Xem [cấu hình GNSS](docs/GNSS_CONFIGURATION.md) và [nâng cấp đồng bộ Dock–UAV](docs/GNSS_MIGRATION.md).
 
 ## 4. Service UAV
 
@@ -191,14 +191,14 @@ systemctl list-units --type=service --all | grep -E "docklink|zenoh|gpsd"
 ## 8. Chẩn đoán lỗi thường gặp
 
 ```bash
-# Lỗi service và dependency
+# Service and dependency errors
 sudo systemctl status docklink-dock-all.service --no-pager -l
 sudo journalctl -xeu docklink-dock-all.service --no-pager -l
 
-# Bridge không kết nối
+# Bridge connection errors
 sudo journalctl -u docklink-uav-all.service -n 300 --no-pager | grep -E "bridge|connect|7447|route"
 
-# Service bị đánh dấu failed sau nhiều lần restart
+# Service reaches the restart limit
 sudo systemctl reset-failed docklink-dock-all.service
 sudo systemctl reset-failed docklink-uav-all.service
 ```

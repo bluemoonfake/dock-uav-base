@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""Normalize GPSD's local UBX stream into one LinkGps per navigation epoch."""
+
+import calendar
+from collections import Counter, deque
+from datetime import datetime
+import json
+import math
+import socket
+from threading import Event, Thread
+import time
+
+import rclpy
+from rclpy.clock import Clock, ClockType
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from builtin_interfaces.msg import Time
+from docklink_interfaces.msg import LinkGps
+
+WEEK_MS = 604_800_000
+NS = 1_000_000_000
+PVT, COV, HP = 'NAV-PVT', 'NAV-COV', 'NAV-HPPOSLLH'
+RAW_IDS = (0x0107, 0x0136, 0x0114)
+NAN = float('nan')
+UNKNOWN_SCALARS = (
+    'measurement_age_s', 'latitude_deg', 'longitude_deg', 'altitude_ellipsoid_m',
+    'altitude_amsl_m', 'vel_n_m_s', 'vel_e_m_s', 'vel_d_m_s', 'climb_m_s',
+    'ground_speed_m_s', 'eph_m', 'epv_m', 'sacc_m_s', 'course_deg',
+    'course_accuracy_deg', 'heading_deg', 'heading_accuracy_deg',
+)
+RAW_LENGTHS = {PVT: 100, COV: 72, HP: 44}
+
+
+def ros_time(ns):
+    sec, nanosec = divmod(ns, NS)
+    return Time(sec=sec, nanosec=nanosec)
+
+
+def epoch_utc_ns(pvt):
+    if not (pvt.validDate and pvt.validTime and pvt.fullyResolved):
+        return None
+    if not (-NS < pvt.nano < NS):
+        return None
+    try:
+        # POSIX/ROS time has no distinct representation for UTC second 60.
+        utc = datetime(pvt.year, pvt.month, pvt.day, pvt.hour, pvt.min, pvt.second)
+    except ValueError:
+        return None
+    ns = calendar.timegm(utc.timetuple()) * NS + pvt.nano
+    return ns if 0 < ns < (1 << 31) * NS else None
+
+
+def week_delta(new, previous):
+    return (new - previous + WEEK_MS // 2) % WEEK_MS - WEEK_MS // 2
+
+
+def covariance(cov, prefix):
+    nn, ne, nd, ee, ed, dd = (
+        getattr(cov, prefix + axis) for axis in ('NN', 'NE', 'ND', 'EE', 'ED', 'DD')
+    )
+    values = (nn, ne, nd, ee, ed, dd)
+    if not all(map(math.isfinite, values)) or min(nn, ee, dd) < 0:
+        return None
+    scale = max(map(abs, values))
+    if scale == 0:
+        return None
+    # Allow float32 rounding in the receiver's symmetric positive semidefinite matrix.
+    n, x, y, e, z, d = (value / scale for value in values)
+    if (min(n * e - x*x, n * d - y*y, e * d - z*z) < -1e-6 or
+            n * e * d + 2*x*y*z - n*z*z - e*y*y - d*x*x < -1e-6):
+        return None
+    return (nn, ne, nd, ne, ee, ed, nd, ed, dd)
+
+
+def valid_llh(msg):
+    return not msg.invalidLlh and abs(msg.lat) <= 90 and abs(msg.lon) <= 180
+
+
+def link_gps(**fields):
+    return LinkGps(**({key: NAN for key in UNKNOWN_SCALARS} | fields))
+
+
+def make_measurement(pvt, cov, hp, received_ns):
+    out = link_gps(source='ubx', gps_itow_valid=True, gps_itow_ms=pvt.iTOW,
+                   receive_stamp=ros_time(received_ns))
+    out.gps_ok = bool(pvt.gnssFixOk and pvt.fixType in (2, 3, 4))
+    if out.gps_ok:
+        out.fix_type = LinkGps.FIX_2D if pvt.fixType == 2 else LinkGps.FIX_3D
+    out.rtk_status = pvt.carrSoln if out.gps_ok and pvt.carrSoln in (1, 2) else (
+        LinkGps.RTK_UNKNOWN if pvt.carrSoln == 3 else LinkGps.RTK_NONE)
+    out.satellites_used_valid = True
+    out.satellites_used = pvt.numSV
+    out.horizontal_velocity_valid = out.gps_ok
+    out.vertical_velocity_valid = out.fix_type == LinkGps.FIX_3D
+    out.velocity_valid = out.horizontal_velocity_valid and out.vertical_velocity_valid
+    out.high_precision_position = (out.gps_ok and hp is not None and
+                                   hp.version == 0 and valid_llh(hp))
+    out.position_valid = out.gps_ok and (out.high_precision_position or valid_llh(pvt))
+    if out.position_valid:
+        # pyubx2 has already added the signed HP residuals, including height in mm.
+        pos = hp if out.high_precision_position else pvt
+        out.latitude_deg, out.longitude_deg = pos.lat, pos.lon
+        out.eph_m = pos.hAcc * 0.001
+        if out.fix_type == LinkGps.FIX_3D:
+            out.altitude_ellipsoid_m = pos.height * 0.001
+            out.altitude_amsl_m = pos.hMSL * 0.001
+            out.epv_m = pos.vAcc * 0.001
+    if out.horizontal_velocity_valid:
+        out.vel_n_m_s = pvt.velN * 0.001
+        out.vel_e_m_s = pvt.velE * 0.001
+        out.sacc_m_s = pvt.sAcc * 0.001
+        if pvt.gSpeed >= 0:
+            out.ground_speed_m_s = pvt.gSpeed * 0.001
+        out.course_valid = pvt.gSpeed > pvt.sAcc and 0 <= pvt.headAcc <= 180
+        if out.course_valid:
+            out.course_deg = pvt.headMot % 360
+            out.course_accuracy_deg = pvt.headAcc
+    if out.vertical_velocity_valid:
+        out.vel_d_m_s = pvt.velD * 0.001
+        out.climb_m_s = -out.vel_d_m_s
+    if cov is not None and cov.version == 0:
+        if out.position_valid and out.fix_type == LinkGps.FIX_3D and cov.posCovValid == 1:
+            matrix = covariance(cov, 'posCov')
+            if matrix is not None:
+                out.position_covariance_valid = True
+                out.position_covariance = matrix
+        if out.velocity_valid and cov.velCovValid == 1:
+            matrix = covariance(cov, 'velCov')
+            if matrix is not None:
+                out.velocity_covariance_valid = True
+                out.velocity_covariance = matrix
+    out.reason = 'ubx_pvt' if out.gps_ok else 'ubx_no_fix'
+    return out
+
+
+class Epochs:
+    def __init__(self, wait_s, period_ms):
+        self.wait_s = wait_s
+        self.period_ms = period_ms
+        self.pending = {}
+        self.last_epoch = None
+        self.last_arrival = None
+        self.last_utc = None
+        self.deadline = None
+        self.counts = Counter()
+
+    def add(self, msg, received_ns, steady):
+        tow = msg.iTOW
+        if tow >= WEEK_MS:
+            self.counts['invalid_itow'] += 1
+            return
+        if self.last_epoch is not None:
+            delta = week_delta(tow, self.last_epoch)
+            if delta <= 0:
+                utc = epoch_utc_ns(msg) if msg.identity == PVT else None
+                if (steady - self.last_arrival > 2.0 and utc is not None and
+                        self.last_utc is not None and utc > self.last_utc):
+                    self.pending.clear()
+                    self.last_epoch = None
+                    self.counts['epoch_rebase'] += 1
+                else:
+                    self.counts['duplicate' if delta == 0 else 'out_of_order'] += 1
+                    return
+        if tow not in self.pending:
+            if len(self.pending) == 16:
+                del self.pending[next(iter(self.pending))]
+                self.counts['evicted'] += 1
+            self.pending[tow] = {}
+        bucket = self.pending[tow]
+        if msg.identity in bucket:
+            self.counts['duplicate'] += 1
+            return
+        bucket[msg.identity] = (msg, received_ns, steady)
+
+    def ready(self, now):
+        self.deadline = None
+        lifetime = max(0.25, self.wait_s * 2)
+        for tow, bucket in tuple(self.pending.items()):
+            pvt_arrival = bucket[PVT][2] if PVT in bucket else None
+            for name, (_, _, received) in tuple(bucket.items()):
+                if name == PVT:
+                    continue
+                expires = received + lifetime
+                if now >= expires or (
+                        pvt_arrival is not None and received > pvt_arrival + self.wait_s):
+                    del bucket[name]
+                elif pvt_arrival is None:
+                    self.deadline = min(expires, self.deadline or expires)
+            if not bucket:
+                del self.pending[tow]
+
+        keys = [tow for tow, bucket in self.pending.items() if PVT in bucket]
+        if not keys:
+            return
+        anchor = keys[0] if self.last_epoch is None else self.last_epoch
+        for tow in sorted(keys, key=lambda key: week_delta(key, anchor)):
+            bucket = self.pending[tow]
+            pvt, received_ns, steady = bucket[PVT]
+            expires = steady + self.wait_s
+            if len(bucket) < 3 and now < expires:
+                self.deadline = min(expires, self.deadline or expires)
+                break
+            del self.pending[tow]
+            if now - steady > lifetime:
+                self.counts['expired_pvt'] += 1
+                continue
+            if self.last_epoch is not None and week_delta(tow, self.last_epoch) <= 0:
+                self.counts['out_of_order'] += 1
+                continue
+            cov = bucket[COV][0] if COV in bucket else None
+            hp = bucket[HP][0] if HP in bucket else None
+            out = make_measurement(pvt, cov, hp, received_ns)
+            utc = epoch_utc_ns(pvt)
+            if self.last_epoch is not None:
+                delta = week_delta(tow, self.last_epoch)
+                self.counts['estimated_missing_pvt'] += max(0, round(delta / self.period_ms) - 1)
+                if utc is not None and self.last_utc is not None:
+                    if abs(utc - self.last_utc - delta * 1_000_000) > 100_000_000:
+                        self.counts['utc_discontinuity'] += 1
+                        utc = None
+            self.last_epoch, self.last_arrival = tow, steady
+            self.last_utc = utc
+            if utc is not None:
+                out.stamp = ros_time(utc)
+                out.timestamp_valid = True
+            self.counts['missing_cov'] += cov is None
+            self.counts['missing_hp'] += hp is None
+            self.counts['published'] += 1
+            yield out
+
+
+def gpsd_watch(connection, stream, device):
+    connection.sendall(b'?DEVICES;\n')
+    for _ in range(8):
+        line = stream.readline(16385)
+        if not line or len(line) > 16384:
+            raise OSError('GPSD inventory unavailable')
+        data = json.loads(line)
+        if data.get('class') == 'DEVICES':
+            paths = [entry['path'] for entry in data.get('devices', [])]
+            if not device and len(paths) == 1:
+                device = paths[0]
+            if device not in paths:
+                raise OSError('select the existing GPSD device in gpsd_device')
+            watch = json.dumps({'enable': True, 'raw': 2, 'device': device},
+                               separators=(',', ':'))
+            connection.sendall(f'?WATCH={watch};\n'.encode('ascii'))
+            return
+    raise OSError('GPSD did not return a device inventory')
+
+
+class InterruptibleStream:
+    def __init__(self, stream, stop):
+        self.stream = stream
+        self.stop = stop
+
+    def read(self, count):
+        return b'' if self.stop.is_set() else self.stream.read(count)
+
+    def readline(self):
+        return b'' if self.stop.is_set() else self.stream.readline(1024)
+
+
+class DockGnss(Node):
+    def __init__(self):
+        super().__init__('dock_ubx_bridge_node')
+        backend = self.declare_parameter('backend', 'ubx').value
+        self.dock_id = self.declare_parameter('dock_id', 'dock_01').value
+        self.frame_id = self.declare_parameter('frame_id', 'wgs84').value
+        topic = self.declare_parameter('gps_raw_topic', '/dock/dock_01/gps_raw').value
+        self.pub = self.create_publisher(LinkGps, topic, qos_profile_sensor_data)
+        self.clock = Clock(clock_type=ClockType.STEADY_TIME)
+        self.seq = 0
+        self.stop = Event()
+        self.worker = None
+        if backend == 'fake':
+            self.create_timer(0.1, self.fake, clock=self.clock)
+            return
+        host = self.declare_parameter('gpsd_host', '127.0.0.1').value
+        port = self.declare_parameter('gpsd_port', 2947).value
+        device = self.declare_parameter('gpsd_device', '').value
+        wait_ms = self.declare_parameter('epoch_wait_ms', 30).value
+        period_ms = self.declare_parameter('expected_period_ms', 100).value
+        if not (5 <= wait_ms <= 200 and 0 < period_ms <= 10000):
+            raise ValueError('invalid GNSS epoch wait or expected period')
+        from pyubx2 import UBXReader, UBX_PROTOCOL
+        self.epochs = Epochs(wait_ms * 0.001, period_ms)
+        self.inbox = deque(maxlen=64)
+        self.queue_drops = 0
+        self.wake = self.create_guard_condition(self.drain)
+        self.expiry = self.create_timer(wait_ms * 0.001, self.flush, clock=self.clock,
+                                        autostart=False)
+        self.last_diagnostic = time.monotonic()
+        self.last_published = None
+        self.interarrival_ms = float('nan')
+        self.create_timer(5.0, self.diagnostics, clock=self.clock)
+        self.worker = Thread(target=self.read, args=(host, port, device, UBXReader, UBX_PROTOCOL))
+        self.worker.start()
+
+    def read(self, host, port, device, reader, protocol):
+        while not self.stop.is_set():
+            try:
+                with socket.create_connection((host, port), timeout=1.0) as conn:
+                    with conn.makefile('rb') as stream:
+                        gpsd_watch(conn, stream, device)
+                        messages = reader(InterruptibleStream(stream, self.stop),
+                                          protfilter=protocol, msgfilter=RAW_IDS,
+                                          quitonerror=0)
+                        for raw, msg in messages:
+                            if self.stop.is_set():
+                                return
+                            if msg is not None and len(raw) == RAW_LENGTHS[msg.identity]:
+                                self.enqueue((msg, time.time_ns(), time.monotonic()))
+                raise OSError('GPSD stream closed')
+            except (OSError, ValueError, KeyError) as exc:
+                if not self.stop.is_set():
+                    self.enqueue(None)
+                    self.get_logger().warning(f'GPSD raw stream: {exc}', throttle_duration_sec=5)
+                    self.stop.wait(1.0)
+
+    def enqueue(self, item):
+        if len(self.inbox) == self.inbox.maxlen:
+            self.queue_drops += 1
+        self.inbox.append(item)
+        self.wake.trigger()
+
+    def drain(self):
+        for _ in range(64):
+            if not self.inbox:
+                break
+            item = self.inbox.popleft()
+            if item is None:
+                self.epochs.pending.clear()
+                self.epochs.counts['disconnect'] += 1
+            else:
+                self.epochs.add(*item)
+        self.flush()
+
+    def flush(self):
+        now = time.monotonic()
+        for msg in self.epochs.ready(now):
+            if self.last_published is not None:
+                self.interarrival_ms = (now - self.last_published) * 1000
+            self.last_published = now
+            self.publish(msg)
+        self.expiry.cancel()
+        if self.epochs.deadline is not None:
+            self.expiry.timer_period_ns = max(
+                1_000_000, int((self.epochs.deadline - time.monotonic()) * NS))
+            self.expiry.reset()
+
+    def diagnostics(self):
+        now = time.monotonic()
+        count = self.epochs.counts.pop('published', 0)
+        hz = count / (now - self.last_diagnostic)
+        self.last_diagnostic = now
+        self.get_logger().info(f'UBX rate={hz:.2f} Hz last_publish_interval='
+                               f'{self.interarrival_ms:.1f} ms queue_overruns={self.queue_drops} '
+                               f'{dict(self.epochs.counts)}')
+
+    def publish(self, msg):
+        msg.self_id = self.dock_id
+        msg.frame_id = self.frame_id
+        msg.interface_version = LinkGps.INTERFACE_VERSION
+        msg.seq = self.seq
+        self.seq = (self.seq + 1) % (1 << 32)
+        self.pub.publish(msg)
+
+    def fake(self):
+        stamp = ros_time(time.time_ns())
+        self.publish(link_gps(
+            source='fake', stamp=stamp, receive_stamp=stamp, timestamp_valid=True,
+            gps_ok=True, position_valid=True, fix_type=LinkGps.FIX_3D,
+            latitude_deg=10.762622, longitude_deg=106.660172,
+            altitude_ellipsoid_m=20.0, altitude_amsl_m=20.0,
+            horizontal_velocity_valid=True, vertical_velocity_valid=True, velocity_valid=True,
+            vel_n_m_s=0.0, vel_e_m_s=0.0, vel_d_m_s=0.0, climb_m_s=0.0, ground_speed_m_s=0.0,
+            reason='synthetic_fixture'))
+
+
+def main():
+    rclpy.init()
+    node = None
+    try:
+        node = DockGnss()
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        if node is not None:
+            node.stop.set()
+            if node.worker is not None:
+                node.worker.join()
+            node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

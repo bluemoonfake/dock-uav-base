@@ -1,0 +1,3 @@
+pyubx2 @ git+https://github.com/semuconsulting/pyubx2.git@c594f806e00344c12b0b7857b83904e1cf1dcfd9
+pynmeagps==1.2.0
+pyrtcm==1.2.1

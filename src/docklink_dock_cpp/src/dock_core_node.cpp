@@ -19,7 +19,7 @@ public:
   DockCoreNode()
   : Node("dock_core_node")
   {
-    // Đọc cấu hình từ YAML/launch. Giá trị sau là default nếu không truyền param.
+    // Load parameters from YAML or launch and use the declared defaults for missing values.
     dock_id_ = this->declare_parameter<std::string>("dock_id", "dock_01");
     uav_id_ = this->declare_parameter<std::string>("uav_id", "uav_01");
 
@@ -31,17 +31,17 @@ public:
     gps_timeout_s_ = this->declare_parameter<double>("gps_timeout_s", 3.0);
     auto_ready_from_gps_ = this->declare_parameter<bool>("auto_ready_from_gps", true);
 
-    // Publisher chính của Dock: GPS đã lọc và status Dock.
+    // Publish Dock GNSS data and status.
     gps_pub_ = this->create_publisher<LinkGps>(gps_out_topic_, rclcpp::SensorDataQoS());
     status_pub_ = this->create_publisher<LinkStatus>(status_topic_, 10);
 
-    // Nhận GPS raw từ dock_gpsd_bridge_node.
+    // Subscribe to the local GNSS adapter.
     gps_sub_ = this->create_subscription<LinkGps>(
       gps_raw_topic_,
       rclcpp::SensorDataQoS(),
       std::bind(&DockCoreNode::onGpsRaw, this, std::placeholders::_1));
 
-    // Service local cho module khác set trạng thái Dock.
+    // Expose a local service for setting Dock status.
     set_status_srv_ = this->create_service<SetLinkStatus>(
       "/dock/" + dock_id_ + "/set_status",
       std::bind(
@@ -50,12 +50,12 @@ public:
         std::placeholders::_1,
         std::placeholders::_2));
 
-    // Publish status định kỳ theo status_period_s.
+    // Publish status every status_period_s.
     status_timer_ = this->create_wall_timer(
       std::chrono::milliseconds(static_cast<int>(status_period_s_ * 1000.0)),
       std::bind(&DockCoreNode::publishStatus, this));
 
-    // Trạng thái mặc định khi node mới boot.
+    // Set the initial node status.
     status_ = LinkStatus::DOCK_NOT_READY;
     reason_ = "boot_not_ready";
 
@@ -79,7 +79,8 @@ private:
 
   bool gps_seen_{false};
   bool gps_ok_{false};
-  rclcpp::Time last_gps_rx_time_;
+  std::chrono::steady_clock::time_point last_gps_rx_time_;
+  rclcpp::Clock system_clock_{RCL_SYSTEM_TIME};
 
   rclcpp::Publisher<LinkGps>::SharedPtr gps_pub_;
   rclcpp::Publisher<LinkStatus>::SharedPtr status_pub_;
@@ -90,22 +91,14 @@ private:
 private:
   void onGpsRaw(const LinkGps::SharedPtr msg)
   {
-    // Chỉ nhận GPS raw từ đúng Dock đang cấu hình.
-    if (msg->self_id != dock_id_) {
-      return;
-    }
-    // Bỏ qua GPS không hợp lệ hoặc chưa có fix 2D.
-    if (!msg->gps_ok || msg->fix_type < LinkGps::FIX_2D) {
-      gps_ok_ = false;
+    if (msg->self_id != dock_id_ || msg->interface_version != LinkGps::INTERFACE_VERSION) {
       return;
     }
 
-    // Lưu timestamp nhận GPS để publishStatus() kiểm tra freshness.
     gps_seen_ = true;
-    gps_ok_ = true;
-    last_gps_rx_time_ = this->now();
-
-    // Republish GPS đã hợp lệ ra topic GPS chính của Dock.
+    gps_ok_ = msg->gps_ok && msg->position_valid;
+    last_gps_rx_time_ = std::chrono::steady_clock::now();
+    msg->dock_publish_stamp = system_clock_.now();
     gps_pub_->publish(*msg);
   }
 
@@ -113,7 +106,7 @@ private:
     const std::shared_ptr<SetLinkStatus::Request> request,
     std::shared_ptr<SetLinkStatus::Response> response)
   {
-    // Service này chỉ cho phép các status hợp lệ của Dock.
+    // Accept only valid Dock status values.
     if (
       request->status != LinkStatus::DOCK_READY &&
       request->status != LinkStatus::DOCK_NOT_READY &&
@@ -124,7 +117,7 @@ private:
       return;
     }
 
-    // Cập nhật status thủ công từ module khác.
+    // Apply the status requested by the caller.
     status_ = request->status;
     reason_ = request->reason.empty() ? "set_status" : request->reason;
 
@@ -134,21 +127,22 @@ private:
 
   bool gpsFresh() const
   {
-    // GPS fresh nếu đã từng nhận GPS và lần nhận gần nhất chưa quá gps_timeout_s.
+    // GPS is fresh for gps_timeout_s after the last received message.
     if (!gps_seen_) {
       return false;
     }
 
-    return (this->now() - last_gps_rx_time_).seconds() <= gps_timeout_s_;
+    return std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - last_gps_rx_time_).count() <= gps_timeout_s_;
   }
 
   void publishStatus()
   {
-    // Kiểm tra GPS còn mới trước khi quyết định trạng thái Dock.
+    // Check GNSS freshness before updating Dock status.
     const bool fresh = gpsFresh();
 
-    // Nếu bật auto-ready: GPS tốt thì READY, mất GPS thì NOT_READY.
-    // DOCK_CONTACTED được giữ nguyên để tránh auto override khi đang tiếp xúc UAV.
+    // With auto-ready enabled, valid fresh GPS sets READY and loss of GPS sets NOT_READY.
+    // Preserve DOCK_CONTACTED during automatic status updates.
     if (auto_ready_from_gps_ && status_ != LinkStatus::DOCK_CONTACTED) {
       if (fresh && gps_ok_) {
         status_ = LinkStatus::DOCK_READY;
@@ -159,7 +153,7 @@ private:
       }
     }
 
-    // Đóng gói status Dock để UAV hoặc module khác theo dõi.
+    // Build the status message for the UAV and other consumers.
     LinkStatus msg;
     msg.interface_version = LinkStatus::INTERFACE_VERSION;
     msg.self_id = dock_id_;
@@ -170,20 +164,20 @@ private:
     msg.status = status_;
     msg.online = true;
     msg.gps_ok = fresh && gps_ok_;
-    // DockCore MVP hiện chưa theo dõi trạng thái peer UAV.
+    // DockCore leaves UAV peer status unset.
     msg.peer_seen = false;
     msg.peer_gps_ok = false;
     msg.peer_status_ok = false;
     msg.reason = reason_;
 
-    // Publish status định kỳ, mặc định /dock/dock_01/status.
+    // Publish status periodically on /dock/dock_01/status by default.
     status_pub_->publish(msg);
   }
 };
 
 int main(int argc, char ** argv)
 {
-  // Vòng đời chuẩn của một ROS 2 node C++.
+  // Run the standard ROS 2 C++ node lifecycle.
   rclcpp::init(argc, argv);
   auto node = std::make_shared<DockCoreNode>();
   rclcpp::spin(node);

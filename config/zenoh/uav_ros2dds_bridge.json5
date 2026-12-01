@@ -1,9 +1,9 @@
 {
-  // UAV bridge chạy peer mode.
-  // TCP endpoint Dock được truyền bằng scripts/run_bridge_uav.sh.
+  // The UAV bridge runs in peer mode.
+  // scripts/run_bridge_uav.sh supplies the Dock's TCP endpoint.
   mode: "peer",
 
-  // Tắt multicast scouting để chắc chắn dùng NetBird endpoint.
+  // Disable multicast scouting to use the configured NetBird endpoint.
   scouting: {
     multicast: {
       enabled: false,
@@ -15,7 +15,7 @@
       domain: 42,
       ros_automatic_discovery_range: "LOCALHOST",
 
-      // Chỉ route 4 topic link, không route PX4 /fmu/out/*
+      // Route only the four DockLink topics and keep PX4 topics local.
       allow: {
         publishers: [
           "/dock/dock_01/gps",

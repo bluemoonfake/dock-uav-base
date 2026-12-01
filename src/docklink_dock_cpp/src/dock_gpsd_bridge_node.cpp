@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <ctime>
 #include <limits>
 #include <memory>
 #include <regex>
@@ -23,25 +24,19 @@ using LinkGps = docklink_interfaces::msg::LinkGps;
 
 std::chrono::milliseconds ms(int value)
 {
-  // Helper để viết timer theo millisecond cho gọn.
+  // Express timer intervals in milliseconds.
   return std::chrono::milliseconds(value);
 }
 
 double nanDouble()
 {
-  // Giá trị NaN dùng khi gpsd không cung cấp field kiểu double.
+  // Use NaN when GPSD omits a double-valued field.
   return std::numeric_limits<double>::quiet_NaN();
-}
-
-float nanFloat()
-{
-  // Giá trị NaN dùng khi message cần float nhưng dữ liệu không hợp lệ/không có.
-  return std::numeric_limits<float>::quiet_NaN();
 }
 
 bool extractNumber(const std::string & line, const std::string & key, double & value)
 {
-  // Tìm một field số trong JSON text của gpsd, ví dụ "lat":10.762622.
+  // Read a numeric field such as "lat":10.762622 from the GPSD JSON.
   const std::regex re("\"" + key + "\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)");
   std::smatch match;
   if (!std::regex_search(line, match, re)) {
@@ -49,7 +44,11 @@ bool extractNumber(const std::string & line, const std::string & key, double & v
   }
 
   try {
-    value = std::stod(match[1].str());
+    const double parsed = std::stod(match[1].str());
+    if (!std::isfinite(parsed) || std::abs(parsed) > std::numeric_limits<float>::max()) {
+      return false;
+    }
+    value = parsed;
     return true;
   } catch (...) {
     return false;
@@ -58,18 +57,49 @@ bool extractNumber(const std::string & line, const std::string & key, double & v
 
 bool extractInt(const std::string & line, const std::string & key, int & value)
 {
-  // gpsd mode là số nguyên, nhưng tái sử dụng parser số rồi ép về int.
+  // Reuse the numeric parser to read the integer GPSD mode.
   double tmp = 0.0;
   if (!extractNumber(line, key, tmp)) {
+    return false;
+  }
+  if (std::trunc(tmp) != tmp || tmp < std::numeric_limits<int>::min() ||
+    tmp > std::numeric_limits<int>::max())
+  {
     return false;
   }
   value = static_cast<int>(tmp);
   return true;
 }
 
+bool measurementTime(const std::string & line, builtin_interfaces::msg::Time & out)
+{
+  static const std::regex pattern(
+    R"regex("time"\s*:\s*"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z")regex");
+  std::smatch match;
+  if (!std::regex_search(line, match, pattern)) {
+    return false;
+  }
+  std::tm utc{};
+  const auto text = match[1].str();
+  if (!strptime(text.c_str(), "%Y-%m-%dT%H:%M:%S", &utc) || utc.tm_sec > 59) {
+    return false;
+  }
+  const auto sec = timegm(&utc);
+  char normalized[24]{};
+  std::strftime(normalized, sizeof(normalized), "%Y-%m-%dT%H:%M:%S", &utc);
+  if (text != normalized || sec <= 0 || sec > std::numeric_limits<int32_t>::max()) {
+    return false;
+  }
+  auto frac = match[2].str();
+  frac.resize(9, '0');
+  out.sec = static_cast<int32_t>(sec);
+  out.nanosec = static_cast<uint32_t>(std::stoul(frac));
+  return true;
+}
+
 bool hasTpvClass(const std::string & line)
 {
-  // Chỉ bản tin TPV của gpsd mới chứa position/velocity cần publish.
+  // TPV reports contain the position and velocity used by this bridge.
   return line.find("\"class\":\"TPV\"") != std::string::npos ||
          line.find("\"class\": \"TPV\"") != std::string::npos;
 }
@@ -82,17 +112,17 @@ public:
   DockGpsdBridgeNode() 
   : Node("dock_gpsd_bridge_node")
   {
-    // Đọc cấu hình từ YAML/launch. Giá trị sau là default nếu không truyền param.
+    // Load parameters from YAML or launch and use the declared defaults for missing values.
     dock_id_ = this->declare_parameter<std::string>("dock_id", "dock_01");
     gpsd_host_ = this->declare_parameter<std::string>("gpsd_host", "127.0.0.1");
     gpsd_port_ = this->declare_parameter<int>("gpsd_port", 2947);
     gps_raw_topic_ = this->declare_parameter<std::string>("gps_raw_topic", "/dock/dock_01/gps_raw");
     min_fix_type_ = this->declare_parameter<int>("min_fix_type", 2);
-    allow_alt_hae_fallback_ = this->declare_parameter<bool>("allow_alt_hae_fallback", true);
+    frame_id_ = this->declare_parameter<std::string>("frame_id", "wgs84");
 
     gps_pub_ = this->create_publisher<LinkGps>(gps_raw_topic_, rclcpp::SensorDataQoS());
 
-    // Mỗi 100 ms kiểm tra kết nối gpsd hoặc đọc dữ liệu mới.
+    // Check the GPSD connection or read new data every 100 ms.
     timer_ = this->create_wall_timer(ms(100), std::bind(&DockGpsdBridgeNode::tick, this));
 
     RCLCPP_INFO(
@@ -105,7 +135,7 @@ public:
 
   ~DockGpsdBridgeNode() override
   {
-    // Đảm bảo socket TCP tới gpsd được đóng khi node thoát.
+    // Close the GPSD TCP socket when the node exits.
     closeSocket();
   }
 
@@ -115,7 +145,9 @@ private:
   int gpsd_port_{2947};
   std::string gps_raw_topic_;
   int min_fix_type_{2};
-  bool allow_alt_hae_fallback_{true};
+  std::string frame_id_;
+  builtin_interfaces::msg::Time last_stamp_;
+  rclcpp::Clock system_clock_{RCL_SYSTEM_TIME};
 
   int sock_{-1};
   std::string rx_buffer_;
@@ -127,19 +159,19 @@ private:
 private:
   void tick()
   {
-    // Nếu chưa có socket hợp lệ thì thử kết nối lại gpsd.
+    // Reconnect to GPSD when the socket is unavailable.
     if (sock_ < 0) {
       connectGpsd();
       return;
     }
 
-    // Nếu đã kết nối thì đọc dữ liệu gpsd đang có trong socket.
+    // Read available GPSD data when connected.
     readGpsd();
   }
 
   void connectGpsd()
   {
-    // Dọn socket cũ trước khi tạo kết nối mới.
+    // Close the previous socket before opening a new connection.
     closeSocket();
 
     sock_ = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -152,7 +184,7 @@ private:
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<uint16_t>(gpsd_port_));
 
-    // MVP hiện chỉ nhận gpsd_host dạng IPv4, ví dụ 127.0.0.1.
+    // gpsd_host accepts an IPv4 address such as 127.0.0.1.
     if (::inet_pton(AF_INET, gpsd_host_.c_str(), &addr.sin_addr) != 1) {
       RCLCPP_WARN(this->get_logger(), "Only IPv4 gpsd_host is supported in this MVP");
       closeSocket();
@@ -170,30 +202,36 @@ private:
       return;
     }
 
-    // Non-blocking để timer ROS không bị treo khi gpsd chưa gửi dữ liệu.
+    // Use a nonblocking socket so the ROS timer can run while GPSD is idle.
     const int flags = ::fcntl(sock_, F_GETFL, 0);
     if (flags >= 0) {
       ::fcntl(sock_, F_SETFL, flags | O_NONBLOCK);
     }
 
-    // Bật chế độ stream JSON của gpsd.
+    // Enable GPSD JSON streaming.
     const char * watch = "?WATCH={\"enable\":true,\"json\":true};\n";
-    ::send(sock_, watch, std::strlen(watch), 0);
+    if (::send(sock_, watch, std::strlen(watch), MSG_NOSIGNAL) !=
+      static_cast<ssize_t>(std::strlen(watch)))
+    {
+      closeSocket();
+      return;
+    }
 
     RCLCPP_INFO(this->get_logger(), "Connected to gpsd");
   }
 
   void readGpsd()
   {
-    // Đọc nhiều chunk cho tới khi socket non-blocking báo tạm hết dữ liệu.
+    // Read available chunks from the nonblocking socket.
     char buffer[4096];
 
-    while (true) {
+    for (int chunk = 0; chunk < 16; ++chunk) {
       const ssize_t n = ::recv(sock_, buffer, sizeof(buffer), 0);
 
       if (n > 0) {
-        // Dữ liệu gpsd có thể chưa đủ một dòng, nên gom vào rx_buffer_.
+        // Accumulate partial GPSD lines in rx_buffer_.
         rx_buffer_.append(buffer, static_cast<size_t>(n));
+        processLines();
       } else if (n == 0) {
         RCLCPP_WARN(this->get_logger(), "gpsd closed connection");
         closeSocket();
@@ -214,19 +252,19 @@ private:
 
   void processLines()
   {
-    // gpsd gửi mỗi JSON object trên một dòng, phân tách bằng '\n'.
+    // GPSD sends one JSON object per line, separated by '\n'.
     size_t pos = 0;
     while ((pos = rx_buffer_.find('\n')) != std::string::npos) {
       const std::string line = rx_buffer_.substr(0, pos);
       rx_buffer_.erase(0, pos + 1);
 
-      // Chỉ parse TPV, bỏ qua VERSION/DEVICES/SKY/... nếu gpsd gửi kèm.
+      // Parse TPV reports and skip other GPSD messages.
       if (hasTpvClass(line)) {
         parseTpv(line);
       }
     }
 
-    // Bảo vệ nếu stream lỗi không có newline làm buffer phình quá lớn.
+    // Bound the buffer if the stream stops sending newlines.
     if (rx_buffer_.size() > 16384) {
       rx_buffer_.clear();
     }
@@ -234,7 +272,7 @@ private:
 
   void parseTpv(const std::string & line)
   {
-    // TPV hợp lệ cần tối thiểu mode, lat, lon.
+    // A usable position requires TPV mode, latitude, and longitude.
     int mode = 0;
     double lat = nanDouble();
     double lon = nanDouble();
@@ -243,106 +281,100 @@ private:
       return;
     }
 
-    // Bỏ qua GPS chưa fix đủ yêu cầu. mode 2 là 2D, mode 3 là 3D.
-    if (mode < min_fix_type_) {
-      return;
+    LinkGps msg;
+    msg.latitude_deg = msg.longitude_deg = msg.altitude_amsl_m =
+      msg.altitude_ellipsoid_m = msg.measurement_age_s = nanDouble();
+    msg.vel_n_m_s = msg.vel_e_m_s = msg.vel_d_m_s = msg.climb_m_s =
+      msg.ground_speed_m_s = msg.eph_m = msg.epv_m = msg.sacc_m_s = msg.course_deg =
+      msg.course_accuracy_deg = msg.heading_deg = msg.heading_accuracy_deg =
+      std::numeric_limits<float>::quiet_NaN();
+    msg.interface_version = LinkGps::INTERFACE_VERSION;
+    msg.self_id = dock_id_;
+    msg.frame_id = frame_id_;
+    msg.source = "gpsd";
+    msg.receive_stamp = system_clock_.now();
+    msg.timestamp_valid = measurementTime(line, msg.stamp);
+    msg.seq = seq_++;
+    msg.gps_ok = mode >= min_fix_type_ && (mode == 2 || mode == 3);
+    msg.fix_type = msg.gps_ok ? mode : LinkGps::FIX_NONE;
+    msg.position_valid = msg.gps_ok && extractNumber(line, "lat", lat) &&
+      extractNumber(line, "lon", lon) && std::abs(lat) <= 90 && std::abs(lon) <= 180;
+    int status = 0;
+    if (msg.gps_ok && extractInt(line, "status", status)) {
+      msg.rtk_status = status == 3 ? LinkGps::RTK_FIXED :
+        status == 4 ? LinkGps::RTK_FLOAT :
+        status == 0 ? LinkGps::RTK_UNKNOWN : LinkGps::RTK_NONE;
     }
-
-    if (!extractNumber(line, "lat", lat) || !extractNumber(line, "lon", lon)) {
-      return;
-    }
-
-    double alt_msl = nanDouble();
-    double alt_hae = nanDouble();
-
-    bool has_alt_msl = extractNumber(line, "altMSL", alt_msl);
-    bool has_alt_hae = extractNumber(line, "altHAE", alt_hae);
-
-    // Ưu tiên altitude so với mực nước biển, fallback sang HAE nếu được cho phép.
-    double altitude = nanDouble();
-    if (has_alt_msl) {
-      altitude = alt_msl;
-    } else if (allow_alt_hae_fallback_ && has_alt_hae) {
-      altitude = alt_hae;
+    if (msg.position_valid) {
+      msg.latitude_deg = lat;
+      msg.longitude_deg = lon;
+      if (mode == 3) {
+        extractNumber(line, "altMSL", msg.altitude_amsl_m);
+        extractNumber(line, "altHAE", msg.altitude_ellipsoid_m);
+      }
     }
 
     double speed = nanDouble();
     double track = nanDouble();
     double climb = nanDouble();
-
-    const bool has_speed = extractNumber(line, "speed", speed);
-    const bool has_track = extractNumber(line, "track", track);
-    const bool has_climb = extractNumber(line, "climb", climb);
-
-    // Đóng gói dữ liệu gpsd sang message GPS chung của DockLink link.
-    LinkGps msg;
-    msg.interface_version = LinkGps::INTERFACE_VERSION;
-    msg.self_id = dock_id_;
-    msg.frame_id = "wgs84";
-    msg.source = "gpsd";
-    msg.stamp = this->now();
-    msg.seq = seq_++;
-    msg.gps_ok = true;
-    msg.fix_type = (mode >= 3) ? LinkGps::FIX_3D : LinkGps::FIX_2D;
-    msg.latitude_deg = lat;
-    msg.longitude_deg = lon;
-    msg.altitude_amsl_m = altitude;
-
-    msg.velocity_valid = false;
-    msg.vel_n_m_s = nanFloat();
-    msg.vel_e_m_s = nanFloat();
-    msg.vel_d_m_s = nanFloat();
-    msg.climb_m_s = nanFloat();
-
-    // gpsd track là hướng di chuyển theo độ: 0 Bắc, 90 Đông.
-    // Chuyển speed + track thành vận tốc N/E trong hệ NED.
-    if (has_speed && has_track && std::isfinite(speed) && std::isfinite(track)) {
+    const bool has_speed = extractNumber(line, "speed", speed) && speed >= 0;
+    const bool has_track = extractNumber(line, "track", track) && track >= 0 && track < 360;
+    msg.horizontal_velocity_valid = msg.gps_ok && has_speed && has_track;
+    msg.vertical_velocity_valid = msg.fix_type == LinkGps::FIX_3D &&
+      extractNumber(line, "climb", climb);
+    msg.velocity_valid = msg.horizontal_velocity_valid && msg.vertical_velocity_valid;
+    if (msg.gps_ok && has_speed) {
+      msg.ground_speed_m_s = static_cast<float>(speed);
+    }
+    if (msg.horizontal_velocity_valid) {
       const double rad = track * M_PI / 180.0;
-      msg.velocity_valid = true;
       msg.vel_n_m_s = static_cast<float>(speed * std::cos(rad));
       msg.vel_e_m_s = static_cast<float>(speed * std::sin(rad));
+      msg.course_valid = speed > 0;
+      if (msg.course_valid) {
+        msg.course_deg = static_cast<float>(track);
+      }
     }
-
-    // climb > 0 nghĩa là đi lên, còn trục D trong NED dương xuống dưới.
-    if (has_climb && std::isfinite(climb)) {
-      msg.velocity_valid = true;
+    if (msg.vertical_velocity_valid) {
       msg.climb_m_s = static_cast<float>(climb);
       msg.vel_d_m_s = static_cast<float>(-climb);
     }
 
-    msg.heading_valid = false;
-    msg.heading_deg = nanFloat();
-    // Với Dock GPSD, heading tạm dùng track nếu gpsd cung cấp.
-    if (has_track && std::isfinite(track)) {
-      msg.heading_valid = true;
-      msg.heading_deg = static_cast<float>(track);
-    }
-
-    double eph = nanDouble();
-    double epv = nanDouble();
-
-    // gpsd thường có epx/epy/epv. MVP dùng max(epx, epy) làm sai số ngang eph.
     double epx = nanDouble();
     double epy = nanDouble();
-    const bool has_epx = extractNumber(line, "epx", epx);
-    const bool has_epy = extractNumber(line, "epy", epy);
-    const bool has_epv = extractNumber(line, "epv", epv);
-
-    if (has_epx && has_epy) {
-      eph = std::max(epx, epy);
+    double epv = nanDouble();
+    double eps = nanDouble();
+    if (msg.position_valid && extractNumber(line, "epx", epx) &&
+      extractNumber(line, "epy", epy) && std::min(epx, epy) >= 0)
+    {
+      msg.eph_m = static_cast<float>(std::max(epx, epy));
     }
+    if (msg.fix_type == LinkGps::FIX_3D && extractNumber(line, "epv", epv) && epv >= 0) {
+      msg.epv_m = static_cast<float>(epv);
+    }
+    if (msg.horizontal_velocity_valid && extractNumber(line, "eps", eps) && eps >= 0) {
+      msg.sacc_m_s = static_cast<float>(eps);
+    }
+    msg.reason = msg.gps_ok ? "gpsd_tpv" : "gpsd_no_fix";
 
-    msg.eph_m = std::isfinite(eph) ? static_cast<float>(eph) : nanFloat();
-    msg.epv_m = has_epv ? static_cast<float>(epv) : nanFloat();
-    msg.reason = "gpsd_tpv";
-
-    // Publish GPS raw cho dock_core_node kiểm tra freshness và republish ra topic GPS chính.
+    // GPSD may emit supplemental TPVs at the same UTC epoch without a position.
+    if (msg.gps_ok && !msg.position_valid) {
+      return;
+    }
+    if (msg.timestamp_valid) {
+      if (rclcpp::Time(msg.stamp) <= rclcpp::Time(last_stamp_)) {
+        return;
+      }
+      last_stamp_ = msg.stamp;
+    }
+    // Publish raw GPS for dock_core_node to check freshness and forward.
     gps_pub_->publish(msg);
   }
 
   void closeSocket()
   {
-    // sock_ = -1 nghĩa là chưa kết nối; tick() sau đó sẽ thử reconnect.
+    // A socket value of -1 tells tick() to reconnect.
+    rx_buffer_.clear();
     if (sock_ >= 0) {
       ::close(sock_);
       sock_ = -1;
@@ -352,7 +384,7 @@ private:
 
 int main(int argc, char ** argv)
 {
-  // Vòng đời chuẩn của một ROS 2 node C++.
+  // Run the standard ROS 2 C++ node lifecycle.
   rclcpp::init(argc, argv);
   auto node = std::make_shared<DockGpsdBridgeNode>();
   rclcpp::spin(node);

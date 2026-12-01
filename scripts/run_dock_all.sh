@@ -18,7 +18,7 @@ PIDS+=("$!")
 
 sleep 1
 
-./scripts/run_dock_cpp_real.sh &
+./scripts/run_dock_cpp_real.sh "$@" &
 PIDS+=("$!")
 
 wait -n

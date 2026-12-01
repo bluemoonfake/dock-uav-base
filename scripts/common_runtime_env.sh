@@ -4,7 +4,7 @@ set -eo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# ROS setup có thể đọc biến chưa khai báo, nên tắt nounset khi source.
+# Disable nounset while sourcing ROS setup files, which may read unset variables.
 set +u
 source /opt/ros/jazzy/setup.bash
 

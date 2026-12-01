@@ -1,5 +1,5 @@
-# Service local để module khác set status cho Dock hoặc UAV.
-# Ví dụ:
+# Local service for setting Dock or UAV status.
+# Example call.
 #   Dock: DOCK_READY / DOCK_NOT_READY / DOCK_CONTACTED
 #   UAV:  UAV_APPROACHING / UAV_DISARMED / UAV_WANNA_TAKEOFF
 

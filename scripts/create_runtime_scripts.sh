@@ -14,7 +14,7 @@ cat > "$SCRIPT_DIR/common_env.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Tự xác định workspace từ vị trí file scripts/common_env.sh
+# Find the workspace relative to scripts/common_env.sh.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
@@ -29,17 +29,17 @@ else
 fi
 set -u
 
-# Domain nội bộ của hệ DockLink
+# Use the DockLink ROS domain.
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-42}"
 
-# Dùng LOCALHOST nếu bạn bridge qua Zenoh/rmw_zenoh riêng.
-# Nếu muốn DDS trực tiếp qua LAN thì đổi thành SUBNET trong môi trường trước khi chạy.
+# Use LOCALHOST discovery when bridging through Zenoh or rmw_zenoh.
+# Set the discovery range to SUBNET before starting to use DDS directly over the LAN.
 export ROS_AUTOMATIC_DISCOVERY_RANGE="${ROS_AUTOMATIC_DISCOVERY_RANGE:-LOCALHOST}"
 
-# Không khóa ROS chỉ trong localhost kiểu cũ.
+# Clear the legacy localhost-only setting.
 unset ROS_LOCALHOST_ONLY
 
-# Nếu bạn dùng rmw_zenoh_cpp trực tiếp thì chạy:
+# To use rmw_zenoh_cpp directly, run the command below.
 #   USE_RMW_ZENOH=1 ./scripts/run_dock_real.sh
 if [ "${USE_RMW_ZENOH:-0}" = "1" ]; then
   export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_zenoh_cpp}"
@@ -82,11 +82,11 @@ if command -v ss >/dev/null 2>&1; then
 fi
 
 echo "[dock] Starting Dock real nodes:"
-echo "       - dock_gpsd_bridge_node"
+echo "       - configured GNSS backend"
 echo "       - dock_core_node"
 echo ""
 
-exec ros2 launch docklink_dock_cpp dock.launch.py
+exec ros2 launch docklink_dock_cpp dock.launch.py "$@"
 EOF
 
 # ============================================================
@@ -164,43 +164,14 @@ else
 fi
 
 echo ""
-echo "[test] Starting dock_core_node only. GPSD bridge is skipped; fake GPS will be published."
-ros2 run docklink_dock_cpp dock_core_node \
-  --ros-args --params-file "$WS_DIR/src/docklink_dock_cpp/config/dock.yaml" &
+echo "[test] Starting Dock Core and fake GNSS."
+ros2 launch docklink_dock_cpp dock.launch.py gnss_backend:=fake &
 PIDS+=("$!")
 
 sleep 1
 
 echo "[test] Starting uav_core_node."
 ros2 launch docklink_uav_cpp uav.launch.py &
-PIDS+=("$!")
-
-sleep 2
-
-echo "[test] Starting fake Dock GPS at 10 Hz -> /dock/dock_01/gps_raw"
-ros2 topic pub -r 10 /dock/dock_01/gps_raw docklink_interfaces/msg/LinkGps "{
-interface_version: 1,
-self_id: 'dock_01',
-frame_id: 'wgs84',
-source: 'fake_test',
-stamp: {sec: 0, nanosec: 0},
-seq: 1,
-gps_ok: true,
-fix_type: 3,
-latitude_deg: 10.762622,
-longitude_deg: 106.660172,
-altitude_amsl_m: 20.0,
-velocity_valid: true,
-vel_n_m_s: 0.1,
-vel_e_m_s: 0.0,
-vel_d_m_s: 0.0,
-climb_m_s: 0.0,
-heading_valid: true,
-heading_deg: 90.0,
-eph_m: 0.5,
-epv_m: 0.8,
-reason: 'fake_gps'
-}" >/tmp/docklink_fake_dock_gps.log 2>&1 &
 PIDS+=("$!")
 
 sleep 3
@@ -270,37 +241,8 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "[dock-test] Starting dock_core_node only..."
-ros2 run docklink_dock_cpp dock_core_node \
-  --ros-args --params-file "$WS_DIR/src/docklink_dock_cpp/config/dock.yaml" &
-PIDS+=("$!")
-
-sleep 1
-
-echo "[dock-test] Publishing fake GPS raw at 10 Hz..."
-ros2 topic pub -r 10 /dock/dock_01/gps_raw docklink_interfaces/msg/LinkGps "{
-interface_version: 1,
-self_id: 'dock_01',
-frame_id: 'wgs84',
-source: 'fake_test',
-stamp: {sec: 0, nanosec: 0},
-seq: 1,
-gps_ok: true,
-fix_type: 3,
-latitude_deg: 10.762622,
-longitude_deg: 106.660172,
-altitude_amsl_m: 20.0,
-velocity_valid: true,
-vel_n_m_s: 0.0,
-vel_e_m_s: 0.0,
-vel_d_m_s: 0.0,
-climb_m_s: 0.0,
-heading_valid: false,
-heading_deg: 0.0,
-eph_m: 0.5,
-epv_m: 0.8,
-reason: 'fake_gps'
-}" >/tmp/docklink_fake_dock_gps.log 2>&1 &
+echo "[dock-test] Starting Dock Core and fake GNSS..."
+ros2 launch docklink_dock_cpp dock.launch.py gnss_backend:=fake &
 PIDS+=("$!")
 
 sleep 2
