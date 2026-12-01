@@ -12,8 +12,8 @@ mkdir -p config/zenoh scripts
 
 cat > config/zenoh/dock_ros2dds_bridge.json5 <<'EOF'
 {
-  // Dock bridge chạy peer mode và listen TCP.
-  // UAV sẽ connect tới Dock NetBird IP:7447.
+  // The Dock bridge runs in peer mode and listens on TCP.
+  // The UAV connects to the Dock's NetBird address on port 7447.
   mode: "peer",
 
   listen: {
@@ -22,7 +22,7 @@ cat > config/zenoh/dock_ros2dds_bridge.json5 <<'EOF'
     ],
   },
 
-  // Tắt multicast scouting để ép đi qua endpoint NetBird/TCP rõ ràng.
+  // Disable multicast scouting to use the configured NetBird TCP endpoint.
   scouting: {
     multicast: {
       enabled: false,
@@ -31,15 +31,15 @@ cat > config/zenoh/dock_ros2dds_bridge.json5 <<'EOF'
 
   plugins: {
     ros2dds: {
-      // ROS_DOMAIN_ID nội bộ giữa local ROS nodes và local bridge.
+      // ROS domain ID shared by the local nodes and bridge.
       domain: 42,
 
-      // Chỉ discovery DDS local trên cùng máy.
-      // Remote Dock/UAV đi qua Zenoh/NetBird, không đi DDS multicast trực tiếp.
+      // Limit DDS discovery to the local host.
+      // Dock–UAV traffic travels through Zenoh over NetBird.
       ros_automatic_discovery_range: "LOCALHOST",
 
-      // Chỉ route đúng 4 topic của MVP C++.
-      // Tránh bridge nhầm /fmu/out/*, /rosout, /parameter_events, image...
+      // Route only the four DockLink topics listed below.
+      // Keep PX4, logging, parameter events, and images local.
       allow: {
         publishers: [
           "/dock/dock_01/gps",
@@ -59,7 +59,7 @@ cat > config/zenoh/dock_ros2dds_bridge.json5 <<'EOF'
         action_clients: [],
       },
 
-      // Ưu tiên GPS thấp latency hơn status.
+      // Give GPS traffic higher priority than status traffic.
       pub_priorities: [
         "/dock/dock_01/gps=1:express",
         "/uav/uav_01/gps=1:express",
@@ -77,11 +77,11 @@ EOF
 
 cat > config/zenoh/uav_ros2dds_bridge.json5 <<'EOF'
 {
-  // UAV bridge chạy peer mode.
-  // TCP endpoint Dock được truyền bằng scripts/run_bridge_uav.sh.
+  // The UAV bridge runs in peer mode.
+  // scripts/run_bridge_uav.sh supplies the Dock's TCP endpoint.
   mode: "peer",
 
-  // Tắt multicast scouting để chắc chắn dùng NetBird endpoint.
+  // Disable multicast scouting to use the configured NetBird endpoint.
   scouting: {
     multicast: {
       enabled: false,
@@ -93,7 +93,7 @@ cat > config/zenoh/uav_ros2dds_bridge.json5 <<'EOF'
       domain: 42,
       ros_automatic_discovery_range: "LOCALHOST",
 
-      // Chỉ route 4 topic link, không route PX4 /fmu/out/*
+      // Route only the four DockLink topics and keep PX4 topics local.
       allow: {
         publishers: [
           "/dock/dock_01/gps",
@@ -145,8 +145,8 @@ fi
 
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-42}"
 
-# Dùng discovery local để ROS 2 DDS chỉ thấy node trên cùng máy.
-# Zenoh bridge chịu trách nhiệm nối Dock <-> UAV qua NetBird/4G.
+# Limit ROS 2 DDS discovery to the local host.
+# The Zenoh bridge connects the Dock and UAV over NetBird or 4G.
 export ROS_AUTOMATIC_DISCOVERY_RANGE="${ROS_AUTOMATIC_DISCOVERY_RANGE:-LOCALHOST}"
 unset ROS_LOCALHOST_ONLY
 
@@ -218,10 +218,10 @@ source scripts/common_runtime_env.sh
 
 echo "[dock] Starting C++ Dock nodes"
 echo "[dock] Nodes:"
-echo "  - dock_gpsd_bridge_node"
+echo "  - configured GNSS backend"
 echo "  - dock_core_node"
 
-exec ros2 launch docklink_dock_cpp dock.launch.py
+exec ros2 launch docklink_dock_cpp dock.launch.py "$@"
 EOF
 
 # ============================================================
@@ -267,7 +267,7 @@ PIDS+=("$!")
 
 sleep 1
 
-./scripts/run_dock_cpp_real.sh &
+./scripts/run_dock_cpp_real.sh "$@" &
 PIDS+=("$!")
 
 wait -n

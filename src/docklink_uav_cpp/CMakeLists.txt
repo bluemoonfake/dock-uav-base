@@ -12,6 +12,7 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(px4_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
 find_package(docklink_interfaces REQUIRED)
 
 add_executable(uav_core_node
@@ -22,6 +23,7 @@ ament_target_dependencies(uav_core_node
   rclcpp
   px4_msgs
   sensor_msgs
+  geometry_msgs
   docklink_interfaces
 )
 

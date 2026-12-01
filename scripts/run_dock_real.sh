@@ -24,8 +24,8 @@ if command -v ss >/dev/null 2>&1; then
 fi
 
 echo "[dock] Starting Dock real nodes:"
-echo "       - dock_gpsd_bridge_node"
+echo "       - configured GNSS backend"
 echo "       - dock_core_node"
 echo ""
 
-exec ros2 launch docklink_dock_cpp dock.launch.py
+exec ros2 launch docklink_dock_cpp dock.launch.py "$@"

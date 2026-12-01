@@ -1,6 +1,6 @@
-# Status message dùng chung cho Dock và UAV.
-# Không dùng reserve/release.
-# Hai bên publish liên tục khi node chạy.
+# Shared Dock and UAV status message.
+# Reservation and release are outside this message's scope.
+# Both nodes publish status periodically while running.
 
 uint8 INTERFACE_VERSION=1
 

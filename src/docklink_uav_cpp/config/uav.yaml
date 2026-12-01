@@ -9,6 +9,15 @@ uav_core_node:
     dock_gps_topic: "/dock/dock_01/gps"
     dock_status_topic: "/dock/dock_01/status"
     target_gps_topic: "/target/gps"
+    target_velocity_topic: "/target/velocity"
+    target_gnss_topic: "/target/gnss"
+    target_enu_frame: "dock_gnss_enu"
+
+    # Set true after verifying UTC clock synchronization on both hosts.
+    gnss_clocks_synchronized: false
+    gnss_max_age_s: 0.5
+    gnss_future_tolerance_s: 0.05
+    allow_unverified_legacy_fix: true
 
     status_period_s: 1.0
     gps_timeout_s: 3.0
@@ -20,7 +29,7 @@ uav_core_node:
     px4_input_rc_topic: "/fmu/out/input_rc"
 
     # RC wanna takeoff config.
-    # PX4 InputRc values[] là PWM raw, channel_index bắt đầu từ 0.
+    # PX4 InputRc values[] holds raw PWM values and channel_index is zero-based.
     wanna_takeoff_rc_enabled: true
     wanna_takeoff_channel_index: 7
     wanna_takeoff_pwm_threshold: 1700

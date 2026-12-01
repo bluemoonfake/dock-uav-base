@@ -1,17 +1,32 @@
+dock_gnss_launch:
+  ros__parameters:
+    gnss_backend: "gpsd"  # gpsd, ubx, or fake
+    ubx_python: "~/.local/share/docklink/gnss/bin/python"
+
 dock_gpsd_bridge_node:
   ros__parameters:
     dock_id: "dock_01"
     gpsd_host: "127.0.0.1"
     gpsd_port: 2947
 
-    # gpsd_bridge publish topic nội bộ.
+    # The GPSD bridge publishes to this local topic.
     gps_raw_topic: "/dock/dock_01/gps_raw"
 
-    # Chỉ publish khi mode >= 2.
+    # Require mode >= 2 for a valid fix.
     min_fix_type: 2
 
-    # Nếu gpsd không có altMSL thì dùng altHAE.
-    allow_alt_hae_fallback: true
+    frame_id: "wgs84"
+
+dock_ubx_bridge_node:
+  ros__parameters:
+    dock_id: "dock_01"
+    gps_raw_topic: "/dock/dock_01/gps_raw"
+    frame_id: "wgs84"
+    gpsd_host: "127.0.0.1"
+    gpsd_port: 2947
+    gpsd_device: ""  # Auto-select only if GPSD reports exactly one device.
+    epoch_wait_ms: 30
+    expected_period_ms: 100  # Diagnostic target, independent of receiver settings.
 
 dock_core_node:
   ros__parameters:
@@ -25,6 +40,6 @@ dock_core_node:
     status_period_s: 1.0
     gps_timeout_s: 3.0
 
-    # Nếu true: có GPS fresh thì tự READY, mất GPS thì NOT_READY.
-    # Nếu status đang CONTACTED thì không auto override.
+    # When enabled, fresh valid GPS sets READY and loss of GPS sets NOT_READY.
+    # Preserve CONTACTED during automatic status updates.
     auto_ready_from_gps: true
