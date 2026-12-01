@@ -9,7 +9,8 @@ Usage:
   deploy_docklink.sh rollback DOCK_SSH UAV_SSH RELEASE
 
 DOCK_SSH and UAV_SSH are SSH destinations, for example user@dock-vpn.
-UAV_SETUP is an absolute PX4 underlay setup.bash path on the UAV, or -.
+UAV_SETUP is an absolute PX4 underlay setup.bash path on the UAV, or - to use
+the bundled px4_msgs submodule (or the UAV's installed package if absent).
 DOCK_BACKEND defaults to gpsd. Use ubx after checking the existing GPSD raw feed.
 CLOCKS_SYNCED defaults to keep. Use true only after verifying both clocks.
 Uses existing docklink-{dock,uav}-all.service units and their WorkingDirectory.
@@ -38,6 +39,7 @@ remote_worker() {
   case "$operation" in
     stage)
       local underlay=$1 backend=$2 clocks=$3 original config
+      local sources=("$release/src/docklink_interfaces" "$release/src/$package")
       [[ -f $live/setup.bash && -f /opt/ros/jazzy/setup.bash ]]
       if [[ -f $live/$package/share/$package/config/$role.yaml ]]; then
         original="$live/$package/share/$package/config/$role.yaml"
@@ -62,10 +64,12 @@ remote_worker() {
       set -u
       command -v colcon >/dev/null
       if [[ $role == uav ]]; then
-        ros2 pkg prefix px4_msgs >/dev/null || {
-          echo "Supply the absolute PX4 underlay setup.bash path on the UAV" >&2
+        if [[ $underlay == - && -f $release/src/external/px4_msgs/package.xml ]]; then
+          sources+=("$release/src/external/px4_msgs")
+        elif ! ros2 pkg prefix px4_msgs >/dev/null; then
+          echo "Initialize the px4_msgs submodule or supply a PX4 underlay on the UAV" >&2
           return 1
-        }
+        fi
       fi
 
       config="$release/src/$package/config/$role.yaml"
@@ -105,9 +109,9 @@ PY
         /usr/bin/python3 -m venv --system-site-packages "$release/gnss-venv"
         "$release/gnss-venv/bin/python" -m pip install           -r "$release/src/$package/config/ubx-requirements.txt"
       fi
-      args=(--packages-up-to "$package" --executor sequential)
       cd "$release"
-      colcon --log-base "$release/log" build "${args[@]}" --base-paths "$release/src"         --build-base "$release/build" --install-base "$release/install"
+      colcon --log-base "$release/log" build --packages-up-to "$package" --executor sequential \
+        --base-paths "${sources[@]}" --build-base "$release/build" --install-base "$release/install"
       [[ -f $release/install/setup.bash ]]
       touch "$release/staged"
       printf 'Staged %s on %s at %s\n' "$release_id" "$role" "$release"
@@ -269,10 +273,20 @@ main() {
       fi
       root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
       (
+        sources=(src/docklink_interfaces src/docklink_dock_cpp src/docklink_uav_cpp)
+        px4_path=src/external/px4_msgs
+        if [[ $underlay == - && -f $root/$px4_path/package.xml ]]; then
+          pin=$(git -C "$root" rev-parse ":$px4_path")
+          if [[ $(git -C "$root/$px4_path" rev-parse HEAD) != "$pin" ||
+            -n $(git -C "$root/$px4_path" status --porcelain) ]]; then
+            echo "The px4_msgs submodule must be clean and at the recorded commit" >&2
+            return 1
+          fi
+          sources+=("$px4_path")
+        fi
         archive=$(mktemp)
         trap 'rm -f -- "$archive"' EXIT
-        tar -czf "$archive" -C "$root" --exclude='__pycache__' \
-          src/docklink_interfaces src/docklink_dock_cpp src/docklink_uav_cpp
+        tar -czf "$archive" -C "$root" --exclude='.git' --exclude='__pycache__' "${sources[@]}"
         remote "$dock" stage dock - "$backend" keep < "$archive"
         remote "$uav" stage uav "$underlay" "$backend" "$clocks" < "$archive"
       )

@@ -1,6 +1,7 @@
 # Start DockLink with systemd
 
 Use one systemd service on each host. The [Dock launcher](scripts/run_dock_all.sh) starts the Dock ROS 2 nodes and Zenoh bridge. The [UAV launcher](scripts/run_uav_all.sh) starts the UAV ROS 2 node and its Zenoh bridge. Each launcher manages its own bridge.
+Both service entry points use the [shared launcher](scripts/run_docklink.sh). For standalone diagnostics, use its `--local` or `--bridge-only` mode.
 
 ## Prepare both hosts
 
@@ -126,10 +127,10 @@ Confirm `interface_version: 2`. With UBX enabled, check `timestamp_valid`, `meas
 
 Use the [SSH deployment tool](scripts/deploy_docklink.sh) from the checkout you want to deploy. It uses the units above and reads `WorkingDirectory` from each service. Use the service account for SSH and ensure it can run `sudo -n systemctl stop` and `sudo -n systemctl start` for its DockLink unit.
 
-Set `DOCK_SSH` and `UAV_SSH` to the two SSH destinations, `RELEASE` to a new release ID, and `PX4_SETUP` to the absolute path of the PX4 underlay's `setup.bash` on the UAV. Use `-` if the default Jazzy environment on the UAV already provides `px4_msgs`.
+Set `DOCK_SSH` and `UAV_SSH` to the two SSH destinations and `RELEASE` to a new release ID. Initialize the `px4_msgs` submodule in the checkout before staging. To use an existing PX4 underlay, append the absolute path to its `setup.bash` on the UAV after the release ID.
 
 ```bash
-./scripts/deploy_docklink.sh stage "$DOCK_SSH" "$UAV_SSH" "$RELEASE" "$PX4_SETUP"
+./scripts/deploy_docklink.sh stage "$DOCK_SSH" "$UAV_SSH" "$RELEASE"
 ./scripts/deploy_docklink.sh activate "$DOCK_SSH" "$UAV_SSH" "$RELEASE"
 # Restore the previous pair when needed.
 ./scripts/deploy_docklink.sh rollback "$DOCK_SSH" "$UAV_SSH" "$RELEASE"
@@ -137,7 +138,7 @@ Set `DOCK_SSH` and `UAV_SSH` to the two SSH destinations, `RELEASE` to a new rel
 
 `stage` builds both releases while services continue running. `activate` switches both services to the same release and checks for a v2 sample on the UAV. It attempts to restore the previous pair if verification fails. Use a maintenance window for activation and rollback.
 
-To stage UBX, first verify that GPSD forwards F9P `NAV-PVT` data and that the two clocks are synchronized. Then stage a new release with `ubx true` after `"$PX4_SETUP"`. The tool installs the pinned UBX dependency in that release's Python environment on the Dock. For a manual install, follow the [README UBX setup](README.md#run-on-the-dock-and-uav) and apply the settings from [dock.yaml](src/docklink_dock_cpp/config/dock.yaml) and [uav.yaml](src/docklink_uav_cpp/config/uav.yaml) to the running installation before restarting the units.
+To stage UBX, first verify that GPSD forwards F9P `NAV-PVT` data and that the two clocks are synchronized. Append `- ubx true` after the release ID to build with the submodule. To select an existing PX4 underlay, replace `-` with its setup path. The tool installs the pinned UBX dependency in that release's Python environment on the Dock. For a manual install, follow the [README UBX setup](README.md#run-on-the-dock-and-uav) and apply the settings from [dock.yaml](src/docklink_dock_cpp/config/dock.yaml) and [uav.yaml](src/docklink_uav_cpp/config/uav.yaml) to the running installation before restarting the units.
 
 ## Troubleshoot or stop
 

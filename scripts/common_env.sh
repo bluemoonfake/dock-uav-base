@@ -27,7 +27,7 @@ export ROS_AUTOMATIC_DISCOVERY_RANGE="${ROS_AUTOMATIC_DISCOVERY_RANGE:-LOCALHOST
 unset ROS_LOCALHOST_ONLY
 
 # To use rmw_zenoh_cpp directly, run the command below.
-#   USE_RMW_ZENOH=1 ./scripts/run_dock_real.sh
+#   USE_RMW_ZENOH=1 ./scripts/run_docklink.sh dock --local
 if [ "${USE_RMW_ZENOH:-0}" = "1" ]; then
   export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_zenoh_cpp}"
 fi

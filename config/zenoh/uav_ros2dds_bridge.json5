@@ -1,6 +1,6 @@
 {
   // The UAV bridge runs in peer mode.
-  // scripts/run_bridge_uav.sh supplies the Dock's TCP endpoint.
+  // The shared DockLink launcher supplies the Dock's TCP endpoint.
   mode: "peer",
 
   // Disable multicast scouting to use the configured NetBird endpoint.
